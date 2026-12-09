@@ -3,4 +3,6 @@
   description: Check Codesys FBS .folder_meta.json files for duplicated uuids
   language: python
   entry: check-folder-meta-guids
-  files: .folder_meta.json
+  files: (^|/)\.folder_meta\.json$
+  pass_filenames: false
+  require_serial: true
