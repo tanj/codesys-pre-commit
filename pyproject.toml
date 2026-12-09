@@ -1,0 +1,17 @@
+[project]
+name = "codesys-pre-commit"
+version = "0.1.0"
+description = "Pre Commit hook for Codesys File Based projects and libraries"
+readme = "README.md"
+authors = [
+    { name = "John te Bokkel", email = "tanj.tanj@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+check-folder-meta-guids = "codesys_pre_commit.check_folder_meta_guids:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"

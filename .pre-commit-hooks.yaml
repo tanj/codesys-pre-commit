@@ -1,0 +1,6 @@
+- id: folder-meta-check
+  name: Codesys Folder Meta Check
+  description: Check Codesys FBS .folder_meta.json files for duplicated uuids
+  language: python
+  entry: check-folder-meta-guids
+  files: .folder_meta.json
