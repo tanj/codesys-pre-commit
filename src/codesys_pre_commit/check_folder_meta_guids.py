@@ -1,4 +1,4 @@
-"""Pre-commit hook ensuring all .folder_meta.json files in the tree have unique objectGuids."""
+"""Pre-commit hook ensuring .folder_meta.json files have unique objectGuids per project root."""
 
 from __future__ import annotations
 
@@ -14,12 +14,14 @@ from pathlib import Path
 from typing import Any
 
 TARGET_FILENAME = ".folder_meta.json"
+DEFAULT_PROJECT_SUFFIXES = (".fbslib", ".fbsproj")
 
 
 @dataclass
 class MetaFileRecord:
     path: Path
     display_path: str
+    scope: str
     payload: dict[str, Any]
     encoding: str
     newline: str
@@ -53,6 +55,14 @@ def find_meta_files(root: Path) -> list[Path]:
                 files.append(full_path)
 
     return sorted(files)
+
+
+def get_project_scope(rel_path: Path, suffixes: tuple[str, ...]) -> str:
+    """Return the nearest enclosing *.fbslib / *.fbsproj directory, or '.' if none."""
+    for parent in rel_path.parents:
+        if parent.name.lower().endswith(suffixes):
+            return parent.as_posix()
+    return "."
 
 
 def get_head_guid(root: Path, rel_posix_path: str) -> str | None:
@@ -92,6 +102,14 @@ def new_unique_guid(used_guids: set[str]) -> str:
             return candidate
 
 
+def normalize_suffixes(raw_suffixes: Sequence[str] | None) -> tuple[str, ...]:
+    if not raw_suffixes:
+        return DEFAULT_PROJECT_SUFFIXES
+    return tuple(
+        s.lower() if s.startswith(".") else f".{s.lower()}" for s in raw_suffixes
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -99,6 +117,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("."),
         help="Root directory to scan (defaults to current working directory).",
+    )
+    parser.add_argument(
+        "--project-suffix",
+        action="append",
+        dest="project_suffixes",
+        help=(
+            "Project root directory suffix defining an independent GUID scope "
+            "(repeatable; defaults to .fbslib and .fbsproj)."
+        ),
     )
     parser.add_argument(
         "--fix",
@@ -113,16 +140,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
+    suffixes = normalize_suffixes(args.project_suffixes)
     meta_files = find_meta_files(root)
 
     records: dict[str, MetaFileRecord] = {}
-    guid_to_paths: dict[str, list[str]] = defaultdict(list)
+    # Map: scope -> { normalized_guid -> [display_path, ...] }
+    scoped_guids: dict[str, dict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    all_used_guids: set[str] = set()
     invalid_records: list[tuple[MetaFileRecord, str]] = []
     errors: list[str] = []
     fixed: list[str] = []
 
     for file_path in meta_files:
-        display_path = file_path.relative_to(root).as_posix()
+        rel_path = file_path.relative_to(root)
+        display_path = rel_path.as_posix()
+        scope = get_project_scope(rel_path, suffixes)
+
         try:
             raw_bytes = file_path.read_bytes()
             encoding = "utf-8-sig" if raw_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
@@ -141,6 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rec = MetaFileRecord(
             path=file_path,
             display_path=display_path,
+            scope=scope,
             payload=payload,
             encoding=encoding,
             newline=newline,
@@ -162,48 +198,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             invalid_records.append((rec, f"MALFORMED GUID ('{raw_guid}')"))
             continue
 
-        guid_to_paths[normalized_guid].append(display_path)
-
-    used_guids = set(guid_to_paths.keys())
+        scoped_guids[scope][normalized_guid].append(display_path)
+        all_used_guids.add(normalized_guid)
 
     # Handle missing / malformed objectGuids
     for rec, reason in invalid_records:
         if args.fix:
-            replacement = new_unique_guid(used_guids)
+            replacement = new_unique_guid(all_used_guids)
             write_meta_file(rec, replacement)
             fixed.append(f"  [FIXED {reason}] {rec.display_path} -> {replacement}")
         else:
             errors.append(f"  [{reason}] {rec.display_path}")
 
-    # Handle duplicate objectGuids
-    duplicates = {
-        g: sorted(paths) for g, paths in guid_to_paths.items() if len(paths) > 1
-    }
+    # Collect duplicates strictly within each project scope
+    scoped_duplicates: dict[tuple[str, str], list[str]] = {}
+    for scope, guid_map in sorted(scoped_guids.items()):
+        for guid, paths in sorted(guid_map.items()):
+            if len(paths) > 1:
+                scoped_duplicates[(scope, guid)] = sorted(paths)
+
     if args.fix:
-        for guid, paths in sorted(duplicates.items()):
+        for (_scope, guid), paths in sorted(scoped_duplicates.items()):
             head_owners = [p for p in paths if get_head_guid(root, p) == guid]
             keeper = head_owners[0] if head_owners else paths[0]
             for p in paths:
                 if p == keeper:
                     continue
-                replacement = new_unique_guid(used_guids)
+                replacement = new_unique_guid(all_used_guids)
                 write_meta_file(records[p], replacement)
                 fixed.append(
                     f"  [FIXED DUPLICATE] {p}: {guid} -> {replacement} (kept in {keeper})"
                 )
-        duplicates.clear()
+        scoped_duplicates.clear()
 
     if fixed:
         print(f"Modified {len(fixed)} {TARGET_FILENAME} file(s):", file=sys.stderr)
         for msg in fixed:
             print(msg, file=sys.stderr)
 
-    if errors or duplicates:
+    if errors or scoped_duplicates:
         print(f"\nERROR: {TARGET_FILENAME} validation failed:\n", file=sys.stderr)
         for err in errors:
             print(err, file=sys.stderr)
-        for guid, paths in sorted(duplicates.items()):
-            print(f"  [DUPLICATE GUID] {guid} found in:", file=sys.stderr)
+        for (scope, guid), paths in sorted(scoped_duplicates.items()):
+            scope_label = "repo root" if scope == "." else scope
+            print(f"  [DUPLICATE GUID] {guid} in {scope_label}:", file=sys.stderr)
             for p in paths:
                 print(f"    - {p}", file=sys.stderr)
         if not args.fix:
@@ -212,8 +251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-    # Follow pre-commit convention: exit 1 if errors remain OR files were modified on disk
-    return 1 if (errors or duplicates or fixed) else 0
+    return 1 if (errors or scoped_duplicates or fixed) else 0
 
 
 if __name__ == "__main__":
