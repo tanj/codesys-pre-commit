@@ -6,3 +6,14 @@
   files: (^|/)\.folder_meta\.json$
   pass_filenames: false
   require_serial: true
+
+- id: fix-folder-meta-guids
+  name: Fix duplicate objectGuids in .folder_meta.json
+  description: Regenerates colliding or missing objectGuids in .folder_meta.json files.
+  entry: check-folder-meta-guids
+  args: [--fix]
+  language: python
+  stages: [manual, pre-commit]
+  always_run: true
+  pass_filenames: false
+  require_serial: true

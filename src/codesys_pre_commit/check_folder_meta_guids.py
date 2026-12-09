@@ -9,9 +9,20 @@ import sys
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 TARGET_FILENAME = ".folder_meta.json"
+
+
+@dataclass
+class MetaFileRecord:
+    path: Path
+    display_path: str
+    payload: dict[str, Any]
+    encoding: str
+    newline: str
 
 
 def find_meta_files(root: Path) -> list[Path]:
@@ -25,7 +36,6 @@ def find_meta_files(root: Path) -> list[Path]:
             check=True,
         )
     except subprocess.CalledProcessError, FileNotFoundError:
-        # Fallback if git is unavailable or directory is not a git repository
         return sorted(
             p
             for p in root.rglob(TARGET_FILENAME)
@@ -39,10 +49,47 @@ def find_meta_files(root: Path) -> list[Path]:
         rel_path = Path(raw_path.decode("utf-8", errors="replace"))
         if rel_path.name == TARGET_FILENAME:
             full_path = root / rel_path
-            if full_path.is_file():  # Skip tracked files deleted in the working tree
+            if full_path.is_file():
                 files.append(full_path)
 
     return sorted(files)
+
+
+def get_head_guid(root: Path, rel_posix_path: str) -> str | None:
+    """Return the normalized objectGuid committed in HEAD for rel_posix_path, if any."""
+    proc = subprocess.run(
+        ["git", "show", f"HEAD:{rel_posix_path}"],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+
+    try:
+        payload = json.loads(proc.stdout.decode("utf-8-sig"))
+        raw_guid = payload.get("objectGuid") if isinstance(payload, dict) else None
+        if isinstance(raw_guid, str):
+            return str(uuid.UUID(raw_guid.strip()))
+    except UnicodeDecodeError, json.JSONDecodeError, ValueError:
+        return None
+    return None
+
+
+def write_meta_file(record: MetaFileRecord, new_guid: str) -> None:
+    """Update objectGuid while preserving other JSON fields, BOM, and line endings."""
+    record.payload["objectGuid"] = new_guid
+    text = (json.dumps(record.payload, indent=4) + "\n").replace("\n", record.newline)
+    record.path.write_bytes(text.encode(record.encoding))
+
+
+def new_unique_guid(used_guids: set[str]) -> str:
+    while True:
+        candidate = str(uuid.uuid4())
+        if candidate not in used_guids:
+            used_guids.add(candidate)
+            return candidate
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -54,6 +101,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Root directory to scan (defaults to current working directory).",
     )
     parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Automatically assign new UUIDs to duplicate, missing, or malformed objectGuids.",
+    )
+    parser.add_argument(
         "filenames",
         nargs="*",
         help="Optional filenames passed by pre-commit (ignored; full tree is always scanned).",
@@ -63,58 +115,105 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = args.root.resolve()
     meta_files = find_meta_files(root)
 
+    records: dict[str, MetaFileRecord] = {}
     guid_to_paths: dict[str, list[str]] = defaultdict(list)
+    invalid_records: list[tuple[MetaFileRecord, str]] = []
     errors: list[str] = []
+    fixed: list[str] = []
 
     for file_path in meta_files:
         display_path = file_path.relative_to(root).as_posix()
         try:
-            payload = json.loads(file_path.read_bytes().decode("utf-8-sig"))
+            raw_bytes = file_path.read_bytes()
+            encoding = "utf-8-sig" if raw_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+            newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+            payload = json.loads(raw_bytes.decode("utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             errors.append(f"  [INVALID JSON] {display_path}: {exc}")
             continue
 
-        if not isinstance(payload, dict) or "objectGuid" not in payload:
-            errors.append(f"  [MISSING GUID] {display_path}: missing 'objectGuid' key")
+        if not isinstance(payload, dict):
+            errors.append(
+                f"  [INVALID JSON] {display_path}: top-level JSON value must be an object"
+            )
+            continue
+
+        rec = MetaFileRecord(
+            path=file_path,
+            display_path=display_path,
+            payload=payload,
+            encoding=encoding,
+            newline=newline,
+        )
+        records[display_path] = rec
+
+        if "objectGuid" not in payload:
+            invalid_records.append((rec, "MISSING GUID"))
             continue
 
         raw_guid = payload["objectGuid"]
         if not isinstance(raw_guid, str):
-            errors.append(
-                f"  [INVALID GUID] {display_path}: 'objectGuid' must be a string"
-            )
+            invalid_records.append((rec, "INVALID GUID"))
             continue
 
         try:
             normalized_guid = str(uuid.UUID(raw_guid.strip()))
         except ValueError:
-            errors.append(
-                f"  [MALFORMED GUID] {display_path}: '{raw_guid}' is not a valid UUID"
-            )
+            invalid_records.append((rec, f"MALFORMED GUID ('{raw_guid}')"))
             continue
 
         guid_to_paths[normalized_guid].append(display_path)
 
-    duplicates = {g: paths for g, paths in guid_to_paths.items() if len(paths) > 1}
+    used_guids = set(guid_to_paths.keys())
 
-    if not errors and not duplicates:
-        return 0
+    # Handle missing / malformed objectGuids
+    for rec, reason in invalid_records:
+        if args.fix:
+            replacement = new_unique_guid(used_guids)
+            write_meta_file(rec, replacement)
+            fixed.append(f"  [FIXED {reason}] {rec.display_path} -> {replacement}")
+        else:
+            errors.append(f"  [{reason}] {rec.display_path}")
 
-    print(f"ERROR: {TARGET_FILENAME} validation failed:\n", file=sys.stderr)
+    # Handle duplicate objectGuids
+    duplicates = {
+        g: sorted(paths) for g, paths in guid_to_paths.items() if len(paths) > 1
+    }
+    if args.fix:
+        for guid, paths in sorted(duplicates.items()):
+            head_owners = [p for p in paths if get_head_guid(root, p) == guid]
+            keeper = head_owners[0] if head_owners else paths[0]
+            for p in paths:
+                if p == keeper:
+                    continue
+                replacement = new_unique_guid(used_guids)
+                write_meta_file(records[p], replacement)
+                fixed.append(
+                    f"  [FIXED DUPLICATE] {p}: {guid} -> {replacement} (kept in {keeper})"
+                )
+        duplicates.clear()
 
-    for err in errors:
-        print(err, file=sys.stderr)
+    if fixed:
+        print(f"Modified {len(fixed)} {TARGET_FILENAME} file(s):", file=sys.stderr)
+        for msg in fixed:
+            print(msg, file=sys.stderr)
 
-    for guid, paths in sorted(duplicates.items()):
-        print(f"  [DUPLICATE GUID] {guid} found in:", file=sys.stderr)
-        for p in sorted(paths):
-            print(f"    - {p}", file=sys.stderr)
+    if errors or duplicates:
+        print(f"\nERROR: {TARGET_FILENAME} validation failed:\n", file=sys.stderr)
+        for err in errors:
+            print(err, file=sys.stderr)
+        for guid, paths in sorted(duplicates.items()):
+            print(f"  [DUPLICATE GUID] {guid} found in:", file=sys.stderr)
+            for p in paths:
+                print(f"    - {p}", file=sys.stderr)
+        if not args.fix:
+            print(
+                "\nRun with --fix to regenerate colliding/missing GUIDs.",
+                file=sys.stderr,
+            )
 
-    print(
-        '\nGenerate a replacement GUID with: python -c "import uuid; print(uuid.uuid4())"',
-        file=sys.stderr,
-    )
-    return 1
+    # Follow pre-commit convention: exit 1 if errors remain OR files were modified on disk
+    return 1 if (errors or duplicates or fixed) else 0
 
 
 if __name__ == "__main__":
