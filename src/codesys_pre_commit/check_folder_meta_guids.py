@@ -83,9 +83,10 @@ def main() -> int:
         action="store_true",
         help="Check working tree files (including unstaged/untracked) instead of the Git index.",
     )
+    parser.add_argument("ENTRIES", nargs="+", help="list of files to check")
     args = parser.parse_args()
 
-    entries = get_worktree_entries() if args.worktree else get_staged_entries()
+    entries = get_worktree_entries() if args.worktree else args.ENTRIES
     guid_to_paths: dict[str, list[str]] = defaultdict(list)
     errors: list[str] = []
 
