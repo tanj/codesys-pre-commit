@@ -208,3 +208,39 @@ def test_gitignored_files_are_skipped(tmp_path: Path) -> None:
     write_meta(tmp_path / "build" / "core.fbslib" / "Src", {"objectGuid": GUID_A})
 
     assert hook.main(["--root", str(tmp_path)]) == 0
+
+
+def test_empty_file_detected_and_fixed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    zero_byte = write_meta(tmp_path / "core.fbslib" / "ZeroByte", "")
+    whitespace_bom = write_meta(
+        tmp_path / "core.fbslib" / "WhitespaceBom",
+        "   \n\t  ",
+        bom=True,
+        crlf=True,
+    )
+
+    # Without --fix, empty files fail validation with [EMPTY FILE]
+    assert hook.main(["--root", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "[EMPTY FILE] core.fbslib/ZeroByte/.folder_meta.json" in err
+    assert "[EMPTY FILE] core.fbslib/WhitespaceBom/.folder_meta.json" in err
+
+    # With --fix, both are populated with valid, distinct objectGuid JSON objects
+    assert hook.main(["--root", str(tmp_path), "--fix"]) == 1
+    fix_err = capsys.readouterr().err
+    assert "[FIXED EMPTY FILE]" in fix_err
+
+    guid_1 = read_guid(zero_byte)
+    guid_2 = read_guid(whitespace_bom)
+    assert guid_1 != guid_2
+    assert json.loads(zero_byte.read_text(encoding="utf-8")) == {"objectGuid": guid_1}
+
+    # BOM and CRLF on the whitespace-only file are preserved
+    raw_ws = whitespace_bom.read_bytes()
+    assert raw_ws.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" in raw_ws
+
+    # Follow-up check passes cleanly
+    assert hook.main(["--root", str(tmp_path)]) == 0

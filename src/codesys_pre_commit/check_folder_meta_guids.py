@@ -162,8 +162,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw_bytes = file_path.read_bytes()
             encoding = "utf-8-sig" if raw_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
             newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
-            payload = json.loads(raw_bytes.decode("utf-8-sig"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            decoded = raw_bytes.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"  [INVALID JSON] {display_path}: {exc}")
+            continue
+
+        if not decoded.strip():
+            rec = MetaFileRecord(
+                path=file_path,
+                display_path=display_path,
+                scope=scope,
+                payload={},
+                encoding=encoding,
+                newline=newline,
+            )
+            records[display_path] = rec
+            invalid_records.append((rec, "EMPTY FILE"))
+            continue
+
+        try:
+            payload = json.loads(decoded)
+        except json.JSONDecodeError as exc:
             errors.append(f"  [INVALID JSON] {display_path}: {exc}")
             continue
 
