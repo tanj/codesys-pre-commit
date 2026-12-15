@@ -123,6 +123,12 @@ def find_required_meta_dirs(
         if rel_dir.name.lower().endswith(suffixes):
             # Skip the *.fbslib / *.fbsproj root container itself
             continue
+        if (
+            rel_dir.parent.name.lower().endswith(suffixes)
+            and rel_dir.name == "Preferences"
+        ):
+            # Skip the {*.fbslib,*.fbsproj}/Preferences
+            continue
 
         scope = "." if root_is_project else get_project_scope(rel_dir, suffixes)
         if not root_is_project and scope == ".":
