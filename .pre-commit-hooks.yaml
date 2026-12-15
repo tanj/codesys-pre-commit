@@ -1,15 +1,15 @@
-- id: folder-meta-check
-  name: Codesys Folder Meta Check
-  description: Check Codesys FBS .folder_meta.json files for duplicated uuids
-  language: python
+- id: check-folder-meta-guids
+  name: Check .folder_meta.json presence and unique objectGuids
+  description: Ensures all non-'^' folders in .fbslib/.fbsproj roots have unique .folder_meta.json files.
   entry: check-folder-meta-guids
-  files: (^|/)\.folder_meta\.json$
+  language: python
+  always_run: true
   pass_filenames: false
   require_serial: true
 
 - id: fix-folder-meta-guids
-  name: Fix duplicate objectGuids in .folder_meta.json
-  description: Regenerates colliding or missing objectGuids in .folder_meta.json files.
+  name: Fix missing or duplicate .folder_meta.json files
+  description: Creates missing .folder_meta.json files and regenerates colliding/invalid objectGuids.
   entry: check-folder-meta-guids
   args: [--fix]
   language: python

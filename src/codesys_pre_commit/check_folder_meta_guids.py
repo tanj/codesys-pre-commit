@@ -1,9 +1,11 @@
-"""Pre-commit hook ensuring .folder_meta.json files have unique objectGuids per project root."""
+#!/usr/bin/env python3
+"""Pre-commit hook ensuring .folder_meta.json files exist and have unique objectGuids per project."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -65,6 +67,73 @@ def get_project_scope(rel_path: Path, suffixes: tuple[str, ...]) -> str:
     return "."
 
 
+def get_ignored_dirs(root: Path, rel_posix_dirs: list[str]) -> set[str]:
+    """Return the subset of rel_posix_dirs ignored by Git, if inside a Git worktree."""
+    if not rel_posix_dirs:
+        return set()
+
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin"],
+            cwd=root,
+            input="".join(f"{d}\0" for d in rel_posix_dirs).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError:
+        return set()
+
+    # Exit code 0 = >=1 path ignored; 1 = no paths ignored; 128 = not a git repo
+    if proc.returncode not in (0, 1):
+        return set()
+
+    return {
+        entry.decode("utf-8", errors="replace")
+        for entry in proc.stdout.split(b"\0")
+        if entry
+    }
+
+
+def find_required_meta_dirs(
+    root: Path, suffixes: tuple[str, ...]
+) -> list[tuple[Path, str]]:
+    """Find all non-ignored directories inside project roots whose names do not end with '^'."""
+    root_is_project = root.name.lower().endswith(suffixes)
+    candidates: list[tuple[Path, Path, str]] = []
+
+    for dirpath, dirnames, _filenames in os.walk(root):
+        # Prune hidden dot-directories (.git, .venv, .pytest_cache, etc.) in-place
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        current = Path(dirpath)
+        if current == root:
+            continue
+
+        rel_dir = current.relative_to(root)
+        candidates.append((current, rel_dir, rel_dir.as_posix()))
+
+    ignored = get_ignored_dirs(root, [rel_posix for _, _, rel_posix in candidates])
+
+    required: list[tuple[Path, str]] = []
+    for full_dir, rel_dir, rel_posix in candidates:
+        if rel_posix in ignored:
+            continue
+        if rel_dir.name.endswith("^"):
+            continue
+        if rel_dir.name.lower().endswith(suffixes):
+            # Skip the *.fbslib / *.fbsproj root container itself
+            continue
+
+        scope = "." if root_is_project else get_project_scope(rel_dir, suffixes)
+        if not root_is_project and scope == ".":
+            # Skip repo-level directories outside any *.fbslib / *.fbsproj project
+            continue
+
+        required.append((full_dir, scope))
+
+    return required
+
+
 def get_head_guid(root: Path, rel_posix_path: str) -> str | None:
     """Return the normalized objectGuid committed in HEAD for rel_posix_path, if any."""
     proc = subprocess.run(
@@ -88,7 +157,7 @@ def get_head_guid(root: Path, rel_posix_path: str) -> str | None:
 
 
 def write_meta_file(record: MetaFileRecord, new_guid: str) -> None:
-    """Update objectGuid while preserving other JSON fields, BOM, and line endings."""
+    """Write or update objectGuid while preserving other JSON fields, BOM, and line endings."""
     record.payload["objectGuid"] = new_guid
     text = (json.dumps(record.payload, indent=4) + "\n").replace("\n", record.newline)
     record.path.write_bytes(text.encode(record.encoding))
@@ -130,7 +199,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fix",
         action="store_true",
-        help="Automatically assign new UUIDs to duplicate, missing, or malformed objectGuids.",
+        help=(
+            "Automatically create missing .folder_meta.json files and regenerate "
+            "duplicate, missing, or malformed objectGuids."
+        ),
     )
     parser.add_argument(
         "filenames",
@@ -144,7 +216,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     meta_files = find_meta_files(root)
 
     records: dict[str, MetaFileRecord] = {}
-    # Map: scope -> { normalized_guid -> [display_path, ...] }
     scoped_guids: dict[str, dict[str, list[str]]] = defaultdict(
         lambda: defaultdict(list)
     )
@@ -220,7 +291,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         scoped_guids[scope][normalized_guid].append(display_path)
         all_used_guids.add(normalized_guid)
 
-    # Handle missing / malformed objectGuids
+    # Check non-'^' directories inside project roots for missing .folder_meta.json files
+    for full_dir, scope in find_required_meta_dirs(root, suffixes):
+        meta_path = full_dir / TARGET_FILENAME
+        display_path = meta_path.relative_to(root).as_posix()
+        if display_path not in records and not meta_path.exists():
+            rec = MetaFileRecord(
+                path=meta_path,
+                display_path=display_path,
+                scope=scope,
+                payload={},
+                encoding="utf-8",
+                newline="\n",
+            )
+            records[display_path] = rec
+            invalid_records.append((rec, "MISSING FILE"))
+
+    # Handle missing files and empty / missing / malformed objectGuids
     for rec, reason in invalid_records:
         if args.fix:
             replacement = new_unique_guid(all_used_guids)
@@ -251,7 +338,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         scoped_duplicates.clear()
 
     if fixed:
-        print(f"Modified {len(fixed)} {TARGET_FILENAME} file(s):", file=sys.stderr)
+        print(
+            f"Created/modified {len(fixed)} {TARGET_FILENAME} file(s):", file=sys.stderr
+        )
         for msg in fixed:
             print(msg, file=sys.stderr)
 
@@ -266,7 +355,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"    - {p}", file=sys.stderr)
         if not args.fix:
             print(
-                "\nRun with --fix to regenerate colliding/missing GUIDs.",
+                "\nRun with --fix to create missing files and regenerate colliding/invalid GUIDs.",
                 file=sys.stderr,
             )
 
